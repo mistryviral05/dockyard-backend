@@ -24,6 +24,7 @@ type Repository interface {
 	GetDetailByID(ctx context.Context, projectID, clerkID string) (*ProjectDetail, error)
 	CheckOwnership(ctx context.Context, projectID, agentID, clerkID string) error
 	ReplaceAgent(ctx context.Context, projectID, agentID string) error
+	UpdateAppPort(ctx context.Context, projectID string, port int) error
 	WithTx(db postgres.DBTX) Repository
 }
 
@@ -200,6 +201,17 @@ func (r *repository) ReplaceAgent(ctx context.Context, projectID, agentID string
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO project_agent (project_id, agent_id) VALUES ($1, $2)
 	`, projectID, agentID)
+
+	return err
+}
+
+// UpdateAppPort wo port set karta hai jahan user ki app container ke andar
+// sun rahi hai. Deploy ke waqt yahi value Traefik ke label aur PORT env me
+// jaati hai, isliye galat hone par app chalu rehne ke bawajood 502 milta hai.
+func (r *repository) UpdateAppPort(ctx context.Context, projectID string, port int) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE projects SET app_port = $2 WHERE id = $1
+	`, projectID, port)
 
 	return err
 }
