@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base32"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,15 +31,17 @@ type Service struct {
 	ghClient   *gh.Client
 	registry   *config.ContainerRegistry
 	centrifugo *centrifugo.Client
+	baseDomain string
 	logger     *slog.Logger
 }
 
-func NewService(repo deployment.Repository, ghClient *gh.Client, registry *config.ContainerRegistry, realtime *centrifugo.Client, logger *slog.Logger) *Service {
+func NewService(repo deployment.Repository, ghClient *gh.Client, registry *config.ContainerRegistry, realtime *centrifugo.Client, baseDomain string, logger *slog.Logger) *Service {
 	return &Service{
 		repo:       repo,
 		ghClient:   ghClient,
 		registry:   registry,
 		centrifugo: realtime,
+		baseDomain: strings.Trim(baseDomain, "."),
 		logger:     logger,
 	}
 }
@@ -51,7 +55,7 @@ func (s *Service) DeployBuild(ctx context.Context, deploymentId string) error {
 		return err
 	}
 	if !claimed {
-		// row queued me nahi hai: kisi aur ne le li, ya cancel ho chuki hai
+
 		s.logger.Warn("build skipped, deployment is not queued",
 			slog.String("deployment_id", deploymentId),
 		)
@@ -71,7 +75,7 @@ func (s *Service) DeployBuild(ctx context.Context, deploymentId string) error {
 		return s.markFailed(deploymentId, "the build source could not be prepared")
 	}
 
-	dockerfilePath, err := s.resolveDockerfile(ctx, buildSource.Dir, deploymentId)
+	dockerfilePath, buildArgs, err := s.resolveDockerfile(ctx, buildSource.Dir, deploymentId)
 	if err != nil {
 		s.logger.Error("failed to resolve the dockerfile",
 			slog.String("deployment_id", deploymentId),
@@ -85,6 +89,7 @@ func (s *Service) DeployBuild(ctx context.Context, deploymentId string) error {
 		return s.markFailed(deploymentId, "the build could not be prepared")
 	}
 	buildSource.Dockerfile = dockerfilePath
+	buildSource.BuildArgs = buildArgs
 
 	s.logger.Info("Dockerfile found", slog.String("deployment_id", deploymentId), slog.String("dockerfile_path", buildSource.Dockerfile))
 
@@ -98,7 +103,14 @@ func (s *Service) DeployBuild(ctx context.Context, deploymentId string) error {
 			slog.String("deployment_id", deploymentId),
 			slog.String("error", err.Error()),
 		)
-		return s.markFailed(deploymentId, "the image could not be built, check the build logs")
+
+		message := "the image could not be built, check the build logs"
+		var failed *buildFailed
+		if errors.As(err, &failed) && failed.Reason != "" {
+			message = "the image could not be built: " + failed.Reason
+		}
+
+		return s.markFailed(deploymentId, message)
 	}
 	if _, err := s.repo.Transition(ctx, deploymentId, deployment.StatusDeploying, map[string]interface{}{
 		"image_tag": imageTag,
@@ -111,21 +123,33 @@ func (s *Service) DeployBuild(ctx context.Context, deploymentId string) error {
 		slog.String("image_tag", imageTag),
 	)
 	s.publishStatus(deploymentId, deployment.StatusDeploying, "")
-	s.publishSystemLine(deploymentId, "image pushed, starting your app")
+	s.publishSystemLine(deploymentId, "image pushed, sending it to your server")
 
-	if err := sleep(ctx, fakeDeployDuration); err != nil {
-		return s.markFailed(deploymentId, "the deployment was cancelled")
+	domain, err := s.dispatch(ctx, deploymentId, imageTag)
+	if err != nil {
+		s.logger.Error("dispatch failed",
+			slog.String("deployment_id", deploymentId),
+			slog.String("error", err.Error()),
+		)
+
+		switch {
+		case errors.Is(err, deployment.ErrNoAgentForProject):
+			return s.markFailed(deploymentId, "no server is attached to this project")
+		case errors.Is(err, deployment.ErrAgentNotRegistered):
+			return s.markFailed(deploymentId, "the agent on your server has not finished registration")
+		case errors.Is(err, errAgentUnreachable):
+			return s.markFailed(deploymentId, "your server did not answer, check that the agent is running")
+		default:
+			return s.markFailed(deploymentId, "your server rejected the deployment")
+		}
 	}
 
-	if _, err := s.repo.Transition(ctx, deploymentId, deployment.StatusRunning, map[string]interface{}{
-		"container_id": "fake_container_" + deploymentId,
-	}); err != nil {
-		return err
-	}
+	s.logger.Info("deploy command delivered",
+		slog.String("deployment_id", deploymentId),
+		slog.String("domain", domain),
+	)
+	s.publishSystemLine(deploymentId, "your server is pulling the image at https://"+domain)
 
-	s.logger.Info("deployment is running", slog.String("deployment_id", deploymentId))
-	s.publishStatus(deploymentId, deployment.StatusRunning, "")
-	s.publishSystemLine(deploymentId, "deployment is running")
 	return nil
 }
 
@@ -171,7 +195,7 @@ func (s *Service) prepareBuildSource(ctx context.Context, deploymentId string) (
 
 	buildDir, err := s.clone(ctx, buildCtx, token)
 	if err != nil {
-		// adhoora clone bhi disk pe pada reh sakta hai, caller ko cleanup ka mauka do
+
 		return &BuildSource{Dir: buildDir}, err
 	}
 
@@ -215,9 +239,6 @@ func (s *Service) clone(ctx context.Context, b *deployment.BuildContext, token s
 	return buildDir, nil
 }
 
-// nixpacks ka Dockerfile "COPY . /app" teen baar karta hai, isliye context ka
-// har extra byte teen layers me multiply hota hai. Repo ka apna .dockerignore
-// ho to usko haath nahi lagate. Fail hone pe build rokna nahi hai.
 func (s *Service) writeDockerignore(deploymentId, buildDir string) {
 	path := filepath.Join(buildDir, ".dockerignore")
 
@@ -233,12 +254,10 @@ func (s *Service) writeDockerignore(deploymentId, buildDir string) {
 	}
 }
 
-// markFailed ke waqt job ka ctx mar chuka hota hai, isliye naya ctx.
 func (s *Service) markFailed(deploymentID, message string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// wahi message jo db me jaata hai, wahi live view me bhi dikhe
 	s.publishSystemLine(deploymentID, message)
 
 	if _, err := s.repo.Transition(ctx, deploymentID, deployment.StatusFailed, map[string]interface{}{
@@ -255,7 +274,7 @@ func (s *Service) markFailed(deploymentID, message string) error {
 	return nil
 }
 
-func (s *Service) resolveDockerfile(ctx context.Context, buildDir string, deploymentId string) (string, error) {
+func (s *Service) resolveDockerfile(ctx context.Context, buildDir string, deploymentId string) (string, map[string]string, error) {
 	dockerfilePath := filepath.Join(buildDir, "Dockerfile")
 
 	info, err := os.Stat(dockerfilePath)
@@ -264,15 +283,15 @@ func (s *Service) resolveDockerfile(ctx context.Context, buildDir string, deploy
 			slog.String("deployment_id", deploymentId),
 			slog.String("path", dockerfilePath),
 		)
-		return dockerfilePath, nil
+		return dockerfilePath, nil, nil
 	}
 	if err != nil && !os.IsNotExist(err) {
-		return "", err
+		return "", nil, err
 	}
 	return s.generateDockerfile(ctx, deploymentId, buildDir)
 }
 
-func (s *Service) generateDockerfile(ctx context.Context, deploymentId string, buildDir string) (string, error) {
+func (s *Service) generateDockerfile(ctx context.Context, deploymentId string, buildDir string) (string, map[string]string, error) {
 	s.logger.Info("no Dockerfile in the repository, generating one",
 		slog.String("deployment_id", deploymentId),
 	)
@@ -296,7 +315,7 @@ func (s *Service) generateDockerfile(ctx context.Context, deploymentId string, b
 			slog.String("error", err.Error()),
 		)
 
-		return "", fmt.Errorf("%w: %s", errNoDockerfile, reason)
+		return "", nil, fmt.Errorf("%w: %s", errNoDockerfile, reason)
 	}
 
 	generated := filepath.Join(buildDir, ".nixpacks", "Dockerfile")
@@ -305,16 +324,60 @@ func (s *Service) generateDockerfile(ctx context.Context, deploymentId string, b
 			slog.String("deployment_id", deploymentId),
 			slog.String("output", string(out)),
 		)
-		return "", errNoDockerfile
+		return "", nil, errNoDockerfile
+	}
+
+	vars, err := s.nixpacksVariables(ctx, deploymentId, buildDir)
+	if err != nil {
+		return "", nil, err
 	}
 
 	s.logger.Info("dockerfile generated",
 		slog.String("deployment_id", deploymentId),
 		slog.String("path", generated),
+		slog.Int("build_args", len(vars)),
 	)
 
-	return generated, nil
+	return generated, vars, nil
 
+}
+
+func (s *Service) nixpacksVariables(ctx context.Context, deploymentId string, buildDir string) (map[string]string, error) {
+	args := []string{
+		"run", "--rm",
+		"-v", buildDir + ":/app",
+		"-w", "/app",
+		nixpacksImage, "plan", "/app",
+	}
+
+	out, err := exec.CommandContext(ctx, "docker", args...).Output()
+	if err != nil {
+		var stderr string
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = string(exitErr.Stderr)
+		}
+
+		s.logger.Error("nixpacks plan failed",
+			slog.String("deployment_id", deploymentId),
+			slog.String("output", stderr),
+			slog.String("error", err.Error()),
+		)
+		return nil, fmt.Errorf("nixpacks plan: %w", err)
+	}
+
+	var plan struct {
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.Unmarshal(out, &plan); err != nil {
+		s.logger.Error("nixpacks plan could not be parsed",
+			slog.String("deployment_id", deploymentId),
+			slog.String("error", err.Error()),
+		)
+		return nil, fmt.Errorf("nixpacks plan: %w", err)
+	}
+
+	return plan.Variables, nil
 }
 
 func (s *Service) imageTag(src *BuildSource) string {
@@ -331,37 +394,34 @@ func (s *Service) imageTag(src *BuildSource) string {
 	)
 }
 
-// registry repo name sirf lowercase leta hai aur separator ke strict rules
-// rakhta hai. nanoid me uppercase, '-' aur '_' kahin bhi aa sakte hain,
-// isliye use base32-hex me encode karke safe naam banate hain.
 func imageName(projectId string) string {
 	enc := base32.HexEncoding.WithPadding(base32.NoPadding)
 	return "proj-" + strings.ToLower(enc.EncodeToString([]byte(projectId)))
 }
 
-func (s *Service) stream(_ context.Context, deploymentId string, cmd *exec.Cmd) error {
+func (s *Service) stream(_ context.Context, deploymentId string, cmd *exec.Cmd) (string, error) {
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return "", err
 	}
 	cmd.Stderr = cmd.Stdout
 
 	if err := cmd.Start(); err != nil {
-		return err
+		return "", err
 	}
 
-	// stream ke bahar nikalne se pehle bacha hua batch nikal jaana chahiye,
-	// warna failure ki aakhri lines user ko kabhi nahi dikhengi
 	logs := s.newLogStream(deploymentId, LogTypeBuild)
 	defer logs.Close()
 
 	sc := bufio.NewScanner(pipe)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
+	reason := ""
+
 	for sc.Scan() {
 		if err := sc.Err(); err != nil {
 			s.logger.Error("Failed to build output :" + err.Error())
-			return err
+			return reason, err
 		}
 
 		line := sc.Text()
@@ -370,14 +430,15 @@ func (s *Service) stream(_ context.Context, deploymentId string, cmd *exec.Cmd) 
 			slog.String("deployment_id", deploymentId),
 			slog.String("line", line),
 		)
+
+		if found, ok := buildErrorLine(line); ok {
+			reason = found
+		}
 	}
 
-	return cmd.Wait()
+	return reason, cmd.Wait()
 }
 
-// dockerLogin har build ke liye alag docker config folder banata hai. Global
-// ~/.docker/config.json share karne se parallel builds ek doosre ka credential
-// overwrite kar dete hain, aur ek kharab entry poori machine ke pulls tod deti hai.
 func (s *Service) dockerLogin(ctx context.Context, deploymentId string) (string, error) {
 	cfgDir, err := os.MkdirTemp("", "dockyard-docker-")
 	if err != nil {
@@ -425,18 +486,29 @@ func (s *Service) buildImage(ctx context.Context, deploymentId string, src *Buil
 		slog.String("image_tag", tag),
 	)
 
-	cmd := exec.CommandContext(ctx, "docker", "--config", cfgDir,
+	args := []string{
+		"--config", cfgDir,
 		"buildx", "build",
 		"--progress", "plain",
 		"--provenance=false",
+	}
+
+	for name, value := range src.BuildArgs {
+		args = append(args, "--build-arg", name+"="+value)
+	}
+
+	args = append(args,
 		"-f", src.Dockerfile,
 		"-t", tag,
 		"--push",
 		src.Dir,
 	)
 
-	if err := s.stream(ctx, deploymentId, cmd); err != nil {
-		return "", err
+	cmd := exec.CommandContext(ctx, "docker", args...)
+
+	reason, err := s.stream(ctx, deploymentId, cmd)
+	if err != nil {
+		return "", &buildFailed{Reason: reason, err: err}
 	}
 
 	return tag, nil
@@ -451,6 +523,45 @@ func nixpacksReason(out string) string {
 	}
 
 	return "could not detect how to build this project"
+}
+
+func trimBuildPrefix(line string) string {
+	if !strings.HasPrefix(line, "#") {
+		return line
+	}
+
+	_, rest, ok := strings.Cut(line, " ")
+	if !ok {
+		return line
+	}
+	rest = strings.TrimSpace(rest)
+
+	// step ke baad ka token seconds hai, warna line waise hi chhod do
+	if first, after, ok := strings.Cut(rest, " "); ok {
+		if _, err := strconv.ParseFloat(first, 64); err == nil {
+			return strings.TrimSpace(after)
+		}
+	}
+
+	return rest
+}
+
+func buildErrorLine(line string) (string, bool) {
+	line = trimBuildPrefix(strings.TrimSpace(line))
+	lower := strings.ToLower(line)
+
+	if !strings.HasPrefix(lower, "error:") {
+		return "", false
+	}
+	if strings.Contains(lower, "failed to solve") {
+		return "", false
+	}
+
+	if len(line) > maxFailureReason {
+		line = line[:maxFailureReason] + "..."
+	}
+
+	return line, true
 }
 func sleep(ctx context.Context, d time.Duration) error {
 	select {

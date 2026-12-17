@@ -78,7 +78,7 @@ func (s *Service) Create(ctx context.Context, clerkID string, req *CreateProject
 //
 // Ownership check aur write ek hi transaction me hain, warna check aur
 // insert ke beech me agent delete ho sakta hai.
-func (s *Service) SetAgent(ctx context.Context, clerkID, projectID, agentID string) (*ProjectDetailDto, error) {
+func (s *Service) SetAgent(ctx context.Context, clerkID, projectID, agentID string, appPort int) (*ProjectDetailDto, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -93,6 +93,14 @@ func (s *Service) SetAgent(ctx context.Context, clerkID, projectID, agentID stri
 
 	if err := txRepo.ReplaceAgent(ctx, projectID, agentID); err != nil {
 		return nil, err
+	}
+
+	// Port optional hai. Frontend na bheje to purana hi rehta hai, warna
+	// har agent change project ko default pe wapas dhakel deta.
+	if appPort > 0 {
+		if err := txRepo.UpdateAppPort(ctx, projectID, appPort); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

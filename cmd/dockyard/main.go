@@ -22,6 +22,7 @@ import (
 	"github.com/mistryviral05/dockyard/internal/http/modules/user"
 	"github.com/mistryviral05/dockyard/internal/http/modules/workspace"
 	"github.com/mistryviral05/dockyard/internal/http/router"
+	"github.com/mistryviral05/dockyard/internal/http/utils/centrifugo"
 	"github.com/mistryviral05/dockyard/internal/http/utils/cloudflare"
 	"github.com/mistryviral05/dockyard/internal/logger"
 	"github.com/mistryviral05/dockyard/internal/queue"
@@ -65,14 +66,21 @@ func main() {
 
 	wsModule := workspace.New(db, logger)
 	userModule := user.New(db, logger, cfg, wsModule.Repo)
-	githubModule := github.New(db, cfg, logger)
+
+	projectModule := project.New(db, logger)
+
+	// Deployments are built before github: the webhook starts a deployment,
+	// so the github module needs this service handed to it.
+	deploymentModule := deployment.New(db, logger, queueClient)
+
+	// The agent module reports deploy results back onto those deployments, so
+	// it is built after them and shares the same repository.
 	agentModule := agent.New(db, logger, dnsClient, agent.InstallConfig{
 		ServerURL: cfg.AgentInstall.PublicAPIURL,
 		Image:     cfg.AgentInstall.Image,
 		ACMEEmail: cfg.AgentInstall.ACMEEmail,
-	})
-	projectModule := project.New(db, logger)
-	deploymentModule := deployment.New(db, logger, queueClient)
+	}, deployment.NewRepository(db), centrifugo.New(&cfg.Centrifugo))
+	githubModule := github.New(db, cfg, logger, deploymentModule.Service)
 	realtimeModule := realtime.New(db, cfg, logger)
 	authMW := middleware.RequireAuth(logger)
 
@@ -82,7 +90,7 @@ func main() {
 		Github:     githubModule,
 		Agent:      agentModule,
 		Project:    projectModule,
-		Deployment: deploymentModule,
+		Deployment: deploymentModule.Handler,
 		Realtime:   realtimeModule,
 		Auth:       authMW,
 	}

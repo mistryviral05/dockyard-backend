@@ -129,6 +129,21 @@ jobs:
       # It dies with this run, so nothing long lived is left on the box.
       packages: read
     steps:
+      - uses: actions/checkout@v4
+
+      # The vps only needs the compose file, and it has to match the sha that
+      # built these images. Copying it from the repo keeps the box from
+      # drifting behind whatever somebody last edited there by hand.
+      - name: copy the compose file to the vps
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          source: docker-compose.prod.yml
+          target: ${{ vars.DEPLOY_PATH || '/home/dockyard' }}
+
       - name: pull and restart on the vps
         uses: appleboy/ssh-action@v1
         env:
@@ -161,6 +176,11 @@ jobs:
             docker pull ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/dockyard-nixpacks:${{ env.NIXPACKS_VERSION }}
             docker tag ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/dockyard-nixpacks:${{ env.NIXPACKS_VERSION }} \
                        dockyard/nixpacks:${{ env.NIXPACKS_VERSION }}
+
+            # Everything stops first so a deploy never leaves a container from
+            # the previous run alive next to the new one. The redis volume is
+            # named, so the queue survives this.
+            docker compose -f docker-compose.prod.yml down --remove-orphans
 
             docker compose -f docker-compose.prod.yml pull api worker
             docker compose -f docker-compose.prod.yml up -d

@@ -80,7 +80,8 @@ else
     -p 80:80 -p 443:443 \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v dockyard-certs:/certs \
-    traefik:v3.1 \
+    -e DOCKER_API_VERSION=1.44 \
+    traefik:v3.7.9 \
     --providers.docker=true \
     --providers.docker.exposedbydefault=false \
     --providers.docker.network="$NETWORK" \
@@ -164,11 +165,28 @@ docker pull "$AGENT_IMAGE" >/dev/null
 say "starting the agent"
 docker rm -f dockyard-agent >/dev/null 2>&1 || true
 
+# The host filesystem is mounted read only at /host so the agent reports the
+# server it runs on, not the alpine container it lives in. Without this the
+# dashboard shows "Alpine Linux" as the operating system and the disk gauge
+# measures the container overlay instead of the real disk.
 docker run -d --name dockyard-agent --restart always \
   --network "$NETWORK" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_DIR":/var/lib/dockyard \
-  -p "$PORT":"$PORT" \
+  -v /:/host:ro,rslave \
+  -p "127.0.0.1:$PORT:$PORT" \
+  --label traefik.enable=true \
+  --label 'traefik.http.routers.dockyard-agent.rule=Host(`'"$DOMAIN"'`)' \
+  --label traefik.http.routers.dockyard-agent.entrypoints=websecure \
+  --label traefik.http.routers.dockyard-agent.tls.certresolver=le \
+  --label traefik.http.services.dockyard-agent.loadbalancer.server.port="$PORT" \
+  -e HOST_PROC=/host/proc \
+  -e HOST_SYS=/host/sys \
+  -e HOST_ETC=/host/etc \
+  -e HOST_VAR=/host/var \
+  -e HOST_RUN=/host/run \
+  -e HOST_ROOT=/host \
+  -e DOCKYARD_DISK_PATH=/host \
   -e DOCKYARD_CONTROL_PLANE_URL="$SERVER" \
   -e DOCKYARD_STATE_FILE=/var/lib/dockyard/agent.json \
   -e DOCKYARD_AGENT_ADDR="0.0.0.0:$PORT" \
@@ -198,8 +216,10 @@ fi
 
 printf '\n%sAgent is live%s\n\n' "$GREEN$BOLD" "$RESET"
 printf '  agent id   %s\n' "$AGENT_ID"
-printf '  domain     %s\n' "$DOMAIN"
+printf '  domain     https://%s\n' "$DOMAIN"
 printf '  apps       %s\n' "$WILDCARD"
 printf '  public ip  %s\n' "$PUBLIC_IP"
+printf '\n  the agent port is bound to localhost only, traefik serves it on\n'
+printf '  the domain above, so only 80 and 443 need to be open.\n'
 printf '\n  logs       docker logs -f dockyard-agent\n'
 printf '  restart    docker restart dockyard-agent\n\n'

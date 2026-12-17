@@ -121,7 +121,7 @@ func (h *Handler) SetAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	project, err := h.service.SetAgent(r.Context(), clerkID, projectID, req.AgentId)
+	project, err := h.service.SetAgent(r.Context(), clerkID, projectID, req.AgentId, req.AppPort)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrProjectNotFound):
